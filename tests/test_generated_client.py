@@ -76,4 +76,5 @@ async def test_server_registers_generated_tools_only_with_grant_gate():
     gated = {t.name for t in await create_mcp_server(check_grant=lambda name: False).list_tools()}
     names = {o["name"] for o in OPS}
     assert len(names) == 10 and not (names & plain)
-    assert names <= gated and plain <= gated
+    served = {o["name"] for o in OPS if o["cls"] == "read"}  # only plain reads are registered (SERVED)
+    assert served <= gated and plain <= gated and not ((names - served) & gated)
