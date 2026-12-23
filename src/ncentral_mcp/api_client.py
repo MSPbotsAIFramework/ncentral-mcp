@@ -197,6 +197,8 @@ class NcentralClient:
                 raise NcentralError(status, f"{UNSURE} (HTTP {status})", retryable=False, refused=False)
             if status == 200 and not (resp.content and resp.content.strip()):
                 raise NcentralError(status, f"{UNSURE} (empty response)", retryable=False, refused=False)
+            if status == 200 and _is_raw(_parse_body(resp)):  # a 200 that is not JSON confirms nothing
+                raise NcentralError(status, f"{UNSURE} (response is not JSON)", retryable=False, refused=False)
         if status >= 400:
             raise NcentralError(status, self._redact(_error_message(resp, path)))
         return _parse_body(resp)
@@ -280,6 +282,10 @@ def _error_message(resp: httpx.Response, path: str) -> str:
         if parts:
             return f"{fallback}: {' - '.join(parts)[:500]}"
     return fallback
+
+
+def _is_raw(data: Any) -> bool:
+    return isinstance(data, dict) and set(data) == {"raw_response"}
 
 
 class GeneratedClient:

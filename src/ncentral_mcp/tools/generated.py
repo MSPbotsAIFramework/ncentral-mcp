@@ -252,6 +252,8 @@ def _build_fn(op, client_factory, check_grant, guard=None, shape=None):
             again = getattr(exc, "retryable", None)  # the client knows a refusal sent as a 500 from an outage
             again = again if isinstance(again, bool) else st in (0, 429) or st >= 500
             return error_envelope(code, msg, st == 429 or (again and not is_write), st)  # 429: not carried out, so it can be sent again
+        if is_write and isinstance(data, dict) and set(data) == {"raw_response"}:  # a 200 that is not JSON confirms nothing
+            return error_envelope("upstream_error", "The vendor answered with something that is not JSON. " + UNKNOWN, False)
         if data is None:
             if is_write:
                 return json.dumps({"ok": True})
