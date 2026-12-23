@@ -265,3 +265,21 @@ def _error_message(resp: httpx.Response, path: str) -> str:
         if parts:
             return f"{fallback}: {' - '.join(parts)[:500]}"
     return fallback
+
+
+class GeneratedClient:
+    """Adapter for spec-generated tools (tools/generated.py): one generic request.
+
+    Generated paths carry the spec's ``/api`` prefix, which ``NcentralClient`` adds itself.
+    Same retry policy as the hand-written tools: a write is never retried on a 5xx or a
+    network error (so it cannot run twice); only a 429, which N-central refuses before
+    processing, is retried.
+    """
+
+    def __init__(self, client: NcentralClient) -> None:
+        self._client = client
+
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any) -> Any:
+        if path != "/api" and not path.startswith("/api/"):
+            raise NcentralError(400, "Invalid path")
+        return await self._client.request(method, path[len("/api"):], params=params or None, body=json_body)
