@@ -109,7 +109,7 @@ def test_listed_only_with_the_header(rpc, before):
     opened = tools(rpc("tools/list", headers=OPEN))
     assert plain == before  # without the header: exactly the tools there were before, listed identically
     new = set(opened) - set(plain)
-    assert new == set(_served("read")) and new
+    assert new == {o["name"] for o in OPS} and new  # all four classes, one header
     assert all(opened[n]["_meta"][explicit.MARK] is True for n in new)
     assert {n: opened[n] for n in plain} == plain
     assert set(tools(rpc("tools/list"))) == set(plain)
@@ -129,15 +129,18 @@ def test_a_new_tool_runs_with_the_header(rpc):
     assert len(_vendor_requests(rpc)) == 1
 
 
-@pytest.mark.parametrize("cls", ["write", "high_risk", "restricted_read"])
-def test_the_header_does_not_open_writes_or_restricted_reads(rpc, cls):
+@pytest.mark.parametrize("cls", ["read", "restricted_read", "write", "high_risk"])
+def test_every_class_is_gated_by_the_header(rpc, cls):
     names = _served(cls)
     if not names:
         pytest.skip(f"no {cls} operations in this vendor")
-    assert not set(names) & set(tools(rpc("tools/list", headers=OPEN)))
+    plain = tools(rpc("tools/list"))
+    opened = tools(rpc("tools/list", headers=OPEN))
+    assert not set(names) & set(plain) and set(names) <= set(opened)
     for name in names:
-        assert rpc("tools/call", {"name": name, "arguments": {"confirm": True}}, OPEN)["isError"]
-    assert not rpc.sent
+        refused = rpc("tools/call", {"name": name, "arguments": {}})
+        assert refused["isError"] and "Unknown tool" in refused["content"][0]["text"]
+    assert not rpc.sent  # nothing reached the vendor without the header
 
 
 def test_production_entry_passes_the_gate(monkeypatch):

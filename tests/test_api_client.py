@@ -473,3 +473,15 @@ async def test_cut_page_also_fixes_the_nested_paging_summary(monkeypatch):
     assert result["truncated"] is True and 0 < returned < 35 and result["next_offset"] == returned
     assert "next_page" not in result["summary"] and result["summary"]["has_more"] is True
     assert result["summary"]["count"] == returned
+
+
+async def test_write_with_non_json_200_is_unknown_outcome_but_read_is_unchanged():
+    html = lambda _r: httpx.Response(200, text="<html>login</html>", headers={"content-type": "text/html"})  # noqa: E731
+    rec = Recorder(routes={"PUT devices/1/custom-properties/2": html, "GET devices/1": html})
+    client = _client(rec)
+    with pytest.raises(NcentralError) as err:
+        await client.put("devices/1/custom-properties/2", {"value": "x"})
+    assert err.value.retryable is False and "may have executed" in err.value.message
+    assert json.loads(err.value.to_envelope())["error"]["retryable"] is False
+    assert len(rec.calls("PUT", "devices/1/custom-properties/2")) == 1
+    assert await client.get("devices/1") == {"raw_response": "<html>login</html>"}

@@ -15,6 +15,7 @@
 
 import asyncio
 import logging
+import re
 import time
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
@@ -124,13 +125,18 @@ class NcentralClient:
         self._http = http_client
         self.server_url = credentials.server_url.rstrip("/")
         self._token: str | None = None
+        self.wrote = False  # a change request has been put on the wire
 
     def _client(self) -> httpx.AsyncClient:
         return self._http or _get_shared_http_client()
 
-    def _redact(self, text: str) -> str:
+    def _redact(self, text: str, secrets: tuple[str, ...] = ()) -> str:
         text = text.replace(self._credentials.jwt, "[REDACTED]")
-        return text.replace(self._token, "[REDACTED]") if self._token else text
+        text = text.replace(self._token, "[REDACTED]") if self._token else text
+        for secret in secrets:
+            if secret and len(secret) >= 3:
+                text = text.replace(secret, "[REDACTED]")
+        return text
 
     async def _authenticate(self) -> str:
         url = f"{self.server_url}/api/auth/authenticate"
@@ -155,7 +161,7 @@ class NcentralClient:
                 "check X-Ncentral-Server-Url is the N-central server root.",
             )
         if resp.status_code >= 400:
-            raise NcentralError(resp.status_code, self._redact(_error_message(resp, "api/auth/authenticate")))
+            raise NcentralError(resp.status_code, _error_message(resp, "api/auth/authenticate", self._redact))
         data = _parse_body(resp)
         tokens = data.get("tokens") if isinstance(data, dict) else None
         access = tokens.get("access") if isinstance(tokens, dict) else None
@@ -184,27 +190,79 @@ class NcentralClient:
     async def delete(self, path: str, body: Any = None) -> Any:
         return await self.request("DELETE", path, body=body)
 
-    async def request(self, method: str, path: str, params: dict[str, Any] | None = None, body: Any = None) -> Any:
-        """Call ``{server}/api/{path}``; on 401 gets a new access token once and retries."""
-        resp = await self._send(method, path, params, body, await self._bearer())
-        if resp.status_code == 401:
-            resp = await self._send(method, path, params, body, await self._bearer(renew=True))
+    async def request(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None = None,
+        body: Any = None,
+        *,
+        read_only: bool = False,
+        headers: dict[str, str] | None = None,
+        auth: str = "token",
+        content: str | None = None,
+        content_type: str | None = None,
+        secrets: tuple[str, ...] = (),
+    ) -> Any:
+        """Call ``{server}/api/{path}``; on 401 gets a new access token once and retries.
+
+        ``read_only`` marks a POST that only reads (treated like a GET). ``auth`` is "token" (the access
+        token), "jwt" (the caller's User-API Token, for the sign-in call) or "none" (no Authorization header).
+        ``secrets`` are values that must never appear in an error message.
+        """
+        write = method.upper() != "GET" and not read_only
+        if write:  # error text never echoes what the caller sent
+            secrets = (*secrets, *_string_leaves(body), *([content] if isinstance(content, str) else ()))
+        try:
+            token = await self._bearer() if auth == "token" else (self._credentials.jwt if auth == "jwt" else None)
+        except NcentralError as e:
+            if write:  # nothing has been sent yet
+                raise NcentralError(e.status_code, f"Not sent, could not sign in: {e.message}", retryable=e.retryable, refused=True) from e
+            raise
+        if write:
+            self.wrote = True
+        extra = {"headers": headers, "content": content, "content_type": content_type}
+        resp = await self._send(method, path, params, body, token, write, **extra)
+        if resp.status_code == 401 and auth == "token":
+            resp = await self._send(method, path, params, body, await self._bearer(renew=True), write, **extra)
         status = resp.status_code
-        if method.upper() != "GET":  # a write is sent once and its redirect is not followed
+        if write:  # a write is sent once and its redirect is not followed
             if status == 429:
                 raise NcentralError(429, NOT_EXECUTED, retryable=True, refused=True)
             if status >= 500 or status == 408 or 300 <= status < 400:
                 raise NcentralError(status, f"{UNSURE} (HTTP {status})", retryable=False, refused=False)
-            if status == 200 and not (resp.content and resp.content.strip()):
-                raise NcentralError(status, f"{UNSURE} (empty response)", retryable=False, refused=False)
+            if 200 <= status < 300 and status not in (201, 204) or status == 201 and (resp.content or b"").strip():
+                # 204 and an empty 201 (created, nothing to say) are accepted; every other 2xx must carry JSON
+                if not (resp.content and resp.content.strip()):
+                    raise NcentralError(status, f"{UNSURE} (empty response)", retryable=False, refused=False)
+                if _is_raw(_parse_body(resp)):
+                    raise NcentralError(status, f"{UNSURE} (response is not JSON)", retryable=False, refused=False)
         if status >= 400:
-            raise NcentralError(status, self._redact(_error_message(resp, path)))
+            raise NcentralError(status, self._redact(_error_message(resp, path, lambda t: self._redact(t, secrets)), secrets))
         return _parse_body(resp)
 
-    async def _send(self, method: str, path: str, params: dict[str, Any] | None, body: Any, token: str) -> httpx.Response:
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        params: dict[str, Any] | None,
+        body: Any,
+        token: str | None,
+        write: bool | None = None,
+        *,
+        headers: dict[str, str] | None = None,
+        content: str | None = None,
+        content_type: str | None = None,
+    ) -> httpx.Response:
+        write = method.upper() != "GET" if write is None else write
         url = f"{self.server_url}/api/{path.strip('/')}" if path.strip("/") else f"{self.server_url}/api"
         query = {k: v for k, v in (params or {}).items() if v is not None and v != ""}
-        headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+        hdrs = {k: v for k, v in (headers or {}).items() if k.lower() not in ("authorization", "content-type")}
+        hdrs["Accept"] = "application/json"
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        if content is not None and content_type:
+            hdrs["Content-Type"] = content_type
         started = time.monotonic()
         attempt = 0
         while True:
@@ -213,7 +271,8 @@ class NcentralClient:
             error: NcentralError | None = None
             try:
                 resp = await self._client().request(
-                    method, url, params=query, json=body if body is not None else None, headers=headers
+                    method, url, params=query, json=body if body is not None and content is None else None,
+                    content=content, headers=hdrs, follow_redirects=False,
                 )
                 status = resp.status_code
             except httpx.TimeoutException:
@@ -228,7 +287,7 @@ class NcentralClient:
             )
 
             # Only reads are retried; a write is sent once (a 429 is reported as not executed).
-            retryable = method == "GET" and (status == 429 or status == 0 or status >= 500)
+            retryable = method.upper() == "GET" and (status == 429 or status == 0 or status >= 500)
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -236,7 +295,7 @@ class NcentralClient:
                     await asyncio.sleep(delay)
                     continue
             if error is not None:
-                if method != "GET" and status == 0:
+                if write and status == 0:
                     error = NcentralError(0, f"{UNSURE} ({error.message})", retryable=False, refused=False)
                 raise error
             assert resp is not None
@@ -263,7 +322,8 @@ def _parse_body(resp: httpx.Response) -> Any:
         return {"raw_response": resp.text[:2000]}
 
 
-def _error_message(resp: httpx.Response, path: str) -> str:
+def _error_message(resp: httpx.Response, path: str, scrub=lambda t: t) -> str:  # noqa: ANN001
+    """Vendor reason; ``scrub`` removes secrets before the text is cut to length."""
     fallback = f"N-central returned HTTP {resp.status_code} for {path}"
     try:
         payload = resp.json()
@@ -271,30 +331,61 @@ def _error_message(resp: httpx.Response, path: str) -> str:
         text = resp.text.strip()
         if text.lstrip().startswith("<"):  # an HTML error page says nothing useful
             return fallback
-        return f"{fallback}: {text[:300]}" if text else fallback
+        return f"{fallback}: {scrub(text)[:300]}" if text else fallback
     if isinstance(payload, dict):
-        parts = [str(payload[k]) for k in ("message", "error", "detail") if isinstance(payload.get(k), str) and payload[k]][:1]
+        parts = [scrub(str(payload[k])) for k in ("message", "error", "detail") if isinstance(payload.get(k), str) and payload[k]][:1]
         errors = payload.get("errors")
         if isinstance(errors, list):
-            parts += [str(e.get("message", e)) if isinstance(e, dict) else str(e) for e in errors]
+            parts += [scrub(str(e.get("message", e)) if isinstance(e, dict) else str(e)) for e in errors]
         if parts:
             return f"{fallback}: {' - '.join(parts)[:500]}"
     return fallback
+
+
+def _is_raw(data: Any) -> bool:
+    return isinstance(data, dict) and set(data) == {"raw_response"}
 
 
 class GeneratedClient:
     """Adapter for spec-generated tools (tools/generated.py): one generic request.
 
     Generated paths carry the spec's ``/api`` prefix, which ``NcentralClient`` adds itself.
-    Same retry policy as the hand-written tools: a write is never retried on a 5xx or a
-    network error (so it cannot run twice); only a 429, which N-central refuses before
-    processing, is retried.
+    Same policy as the hand-written tools: a write is sent once (never retried, no redirect
+    followed); a 429 is reported as not executed, anything unclear as "may have executed".
     """
 
     def __init__(self, client: NcentralClient) -> None:
         self._client = client
 
-    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, **_unused: Any) -> Any:
+    async def request(self, method: str, path: str, *, params=None, json_body=None, headers=None, scopes=None,
+                      read_only: bool = False, content=None, content_type=None, **_unused: Any) -> Any:
         if path != "/api" and not path.startswith("/api/"):
             raise NcentralError(400, "Invalid path")
-        return await self._client.request(method, path[len("/api"):], params=params or None, body=json_body)
+        # scopes: ["jwt"] signs in with the caller's User-API Token, ["none"] sends no Authorization header
+        auth = "jwt" if scopes == ["jwt"] else "none" if scopes == ["none"] else "token"
+        return await self._client.request(
+            method, path[len("/api"):], params=params or None, body=json_body, read_only=read_only, headers=headers,
+            auth=auth, content=content, content_type=content_type, secrets=_secret_values(json_body, content),
+        )
+
+
+def _string_leaves(o: Any) -> list[str]:
+    """Every string value (4+ characters) inside a request body."""
+    if isinstance(o, str):
+        return [o] if len(o) >= 4 else []
+    if isinstance(o, dict):
+        return [x for v in o.values() for x in _string_leaves(v)]
+    if isinstance(o, list):
+        return [x for v in o for x in _string_leaves(v)]
+    return []
+
+
+_SECRET_KEY = re.compile(r"pass|secret|token|pwd", re.IGNORECASE)
+
+
+def _secret_values(body: Any, content: Any) -> tuple[str, ...]:
+    """Credentials the caller put in a request body: kept out of every error message."""
+    found = [content] if isinstance(content, str) else []
+    if isinstance(body, dict):
+        found += [v for k, v in body.items() if isinstance(v, str) and _SECRET_KEY.search(str(k))]
+    return tuple(found)

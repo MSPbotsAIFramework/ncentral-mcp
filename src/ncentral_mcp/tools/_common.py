@@ -22,6 +22,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from .._json import dump_json_capped, error_envelope
+from ..api_client import UNSURE as UNSURE_CHANGE
 from ..api_client import NcentralClient, NcentralError
 
 logger = logging.getLogger("ncentral_mcp.tools")
@@ -188,6 +189,8 @@ async def run_tool(
         return error_envelope("invalid_argument", str(e), False)
     except Exception as e:  # noqa: BLE001 - tools must never raise
         logger.warning("tool=%s outcome=unexpected error=%s ms=%d", name, type(e).__name__, _ms(started))
+        if getattr(client, "wrote", False):  # a change was already sent: the outcome is unknown
+            return error_envelope("upstream_error", f"Unexpected error: {type(e).__name__}. {UNSURE_CHANGE}", False)
         return error_envelope("upstream_error", f"Unexpected error: {type(e).__name__}", True)
     logger.info("tool=%s outcome=ok ms=%d", name, _ms(started))
     if result is None:
