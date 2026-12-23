@@ -10,7 +10,7 @@ from ncentral_mcp.api_client import GeneratedClient, NcentralClient, NcentralCre
 from ncentral_mcp.tools import explicit, generated as G, generated_ops as OPSMOD, generated_shape
 from ncentral_mcp.tools.generated_ops import OPS
 
-READS = [o for o in OPS if o["cls"] == "read"]
+READS = [o for o in OPS if o["cls"] in ("read", "restricted_read")]
 CREDS = NcentralCredentials("https://nc.example.test", "jwt-test")
 
 
@@ -55,14 +55,14 @@ async def _call(app, name, args=None):
     return json.loads(out[0].text)
 
 
-def test_only_plain_reads_registered_and_count():
-    assert G.SERVED == ("read",)
-    assert len(READS) == 8 and {o["cls"] for o in OPS} == {"read", "write"}
+def test_all_four_classes_served():
+    assert G.SERVED == ("read", "restricted_read", "write", "high_risk") and not G.NEVER_SERVED
+    assert {o["cls"] for o in OPS} == {"read", "restricted_read", "write", "high_risk"}
 
 
 async def test_registered_tools_are_gated_and_marked_untested():
     tools = await _app().list_tools()
-    assert len(tools) == 8
+    assert len(tools) == len(OPS) and {t.name for t in tools} == {o["name"] for o in OPS}
     for t in tools:
         assert t.meta["requiresExplicitGrant"] is True
         assert "[not yet tested with a live account]" in t.description
@@ -126,8 +126,8 @@ async def test_explicit_header_hides_tools_without_it():
     from ncentral_mcp.server import create_mcp_server
 
     mcp = create_mcp_server(check_grant=explicit.opened)
-    assert len(await mcp.list_tools()) > 8  # in-process lists skip the gate; the HTTP path is covered in test_explicit.py
-    assert getattr(mcp._mcp_server, "_explicit_tools") >= {o["name"] for o in READS}
+    assert len(await mcp.list_tools()) > len(OPS)  # in-process lists skip the gate; the HTTP path is covered in test_explicit.py
+    assert getattr(mcp._mcp_server, "_explicit_tools") >= {o["name"] for o in OPS}
 
 
 def test_full_headed_tool_list_under_1mb():
@@ -202,10 +202,9 @@ async def test_write_204_still_succeeds(monkeypatch):
 async def test_generated_write_envelope_429(monkeypatch):
     calls = _upstream(monkeypatch, lambda r: httpx.Response(429, json={"message": "slow"}))
     app = FastMCP("t")
-    G.register(app, lambda: GeneratedClient(NcentralClient(CREDS)), check_grant=lambda n: True,
-               served=("write",))
-    data = await _call(app, "ncentral_put_asset_lifecycle_info", {"device_id": "5", "body": {"allNull": False}, "confirm": True})
-    assert data["error"]["retryable"] is True and "Not executed" in data["error"]["message"] and len(calls) == 1
+    G.register(app, lambda: GeneratedClient(NcentralClient(CREDS)), check_grant=lambda n: True)
+    data = await _call(app, "ncentral_put_asset_lifecycle_info", {"device_id": "5", "body": {"allNull": False}})
+    assert data["error"]["retryable"] is True and "Not carried out" in data["error"]["message"] and len(calls) == 1
 
 
 # ---- round 2 ----

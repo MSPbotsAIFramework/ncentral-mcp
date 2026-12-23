@@ -95,7 +95,7 @@ def _no_sleep(monkeypatch):
 FACTORY = (lambda: GeneratedClient(NcentralClient(NcentralCredentials('https://nc.example.test', 'jwt-test'))))
 EXTRA = [('POST', '/api/auth/authenticate', {'tokens': {'access': {'token': 'tok'}}})]  # auth/token calls a vendor client makes before each request
 EXPECT = (lambda p: p)
-BY = {o["name"]: o for o in OPS}
+BY = {o["name"]: o for o in OPS if o["name"] not in G.SECRET_TOOLS}  # the token tools have their own tests (test_ncentral_new_ops.py)
 
 
 def _val(p):
@@ -118,8 +118,6 @@ def _args(op):
     a = {p["py"]: _val(p) for p in op["params"]}
     if op["body"]:
         a["body"] = _body(op)
-    if op["cls"] in ("write", "high_risk"):
-        a["confirm"] = True
     return a
 
 
@@ -225,11 +223,7 @@ async def test_gating_and_meta(name):
     with respx.mock(assert_all_called=False) as mock:
         route = mock.route().mock(return_value=httpx.Response(200, json={}))
         assert "unauthorized" in _text(await app.call_tool(name, _args(op)))
-        app2 = _app(grant=lambda n: n == name)
-        if op["cls"] in ("write", "high_risk"):
-            a = _args(op)
-            a["confirm"] = False
-            assert "invalid_argument" in _text(await app2.call_tool(name, a))
+        assert "confirm" not in {p["py"] for p in op["params"]} and "confirm" not in tool.parameters["properties"]
         # grant for a different tool must not unlock this one
         app3 = _app(grant=lambda n: n != name)
         assert "unauthorized" in _text(await app3.call_tool(name, _args(op)))
@@ -248,6 +242,8 @@ async def test_error_envelope(name):
             data = json.loads(_text(await app.call_tool(name, _args(op))))
         assert data["error"]["code"] == code and data["error"]["http_status"] == status
         assert data["error"]["retryable"] is (status == 429 or (status == 500 and op["cls"] not in ("write", "high_risk")))
+        if op["cls"] in ("write", "high_risk") and status == 500:
+            assert "may already have been carried out" in data["error"]["message"]
 
 
 @pytest.mark.asyncio
@@ -261,7 +257,7 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
 
     monkeypatch.setattr(httpx.AsyncClient, "send", boom)
     seen = set()
-    for op in OPS:
+    for op in BY.values():
         write = op["cls"] in ("write", "high_risk")
         if write in seen or (write is False and op["method"] != "GET" and not False):
             continue
@@ -276,8 +272,8 @@ async def test_network_error_returns_envelope(monkeypatch, exc_cls):
 async def test_registry_complete_and_unique():
     app = _app()
     names = await _names(app)
-    assert len(OPS) == len(BY)
-    assert set(BY) <= set(names)
+    assert len({o["name"] for o in OPS}) == len(OPS)
+    assert {o["name"] for o in OPS} <= set(names)
 
 
 def test_slim_caps():

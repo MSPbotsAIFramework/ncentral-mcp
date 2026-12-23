@@ -50,9 +50,25 @@ def _rest_hint(items: list, page: int) -> str:
             f"and page_number={start // MAX_PAGE_SIZE + 1} (the first records of that page may repeat).")
 
 
+# Custom property defaults carry their value under plain "value" keys: withheld like every custom property value.
+_PROPERTY_VALUE_OPS = frozenset(("ncentral_get_device_custom_property_default", "ncentral_get_org_custom_property_default"))
+
+
+def _drop_value(o: Any) -> Any:
+    if isinstance(o, list):
+        return [_drop_value(v) for v in o]
+    if isinstance(o, dict):
+        return {k: _drop_value(v) for k, v in o.items() if str(k).lower() != "value"}
+    return o
+
+
 def shape(op: dict, kw: dict, data: Any) -> str | None:
     """Summarise a {data: [...]} page and say how to get the rest; other answers are filtered and cut with guidance."""
+    if op["name"] in _g.SECRET_TOOLS:
+        return None  # the answer is the secret: render() returns it whole
     data = hide_pairs(data)
+    if op["name"] in _PROPERTY_VALUE_OPS:
+        data = _drop_value(data)
     if not isinstance(data, dict) or not isinstance(data.get("data"), list):
         if isinstance(data, list) and len(data) > _g.MAX_ITEMS:
             return json.dumps({"rest": f"{len(data) - _g.MAX_ITEMS} more records are not shown and this answer has no paging to read them.",
