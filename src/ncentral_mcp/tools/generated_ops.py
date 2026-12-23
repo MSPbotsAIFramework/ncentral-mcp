@@ -335,3 +335,39 @@ OPS = [{'name': 'ncentral_api_root',
   'params': [],
   'body': None,
   'oid': 'taskRoot'}]
+
+
+# ---- vendor policy applied on top of the generated table ----
+# Every tool here is untested against a live account.
+UNTESTED = True
+
+# Response keys never returned, at any depth: contact people, e-mail, phone, user names, secrets, costs and prices,
+# custom properties, links that open remote sessions or reports, and free-form content (notes, scripts, commands, logs).
+# "_links" paging links and "cost_centre" are kept.
+DROP_PATTERN = (
+    r"contact|e[_-]?mail|phone|mobile|user_?name|log_?in|logged_?in|last_?user"
+    r"|password|passwd|secret|token|credential|api_?key|access_?key|private_?key|license_?key|serial_?key"
+    r"|cost(?!_?cent(er|re))|price|pricing|margin|revenue|budget|(?<![a-z])rates?$|hourly_?rate|(bill(ing)?|unit|labou?r|pay|sell)_?rate"
+    r"|custom_?(field|propert)"
+    r"|(^|_)url$|[a-z]url$|remote_?(control|access|session)|external_?link|published_?id|report_?access"
+    r"|request_?body|automation_?params|uri_?params|command|(^|_)script|script$|connection_?string|trace|(^|_)logs?$|logs$"
+    r"|notes?$|comments?"
+    r"|stdout|stderr|task_?description"
+    r"|ssh_?key|recovery_?key|encryption_?key|auth_?code|pass_?phrase|cookie|bearer|pwd|hash|signature"
+    r"|(^|_)(pin|otp|salt)($|_)|pin_?code|(^|_)mfa|(^|_)(msrp|mrr)|(^|_)arr$"
+    r"|device_?link|href|[a-z]link$|(^|_)link$"
+)
+
+_REMOVED = {"select", "sort_by", "sort_order", "filter_id"}  # sorting, selecting or a saved filter can narrow by withheld data
+for _op in OPS:
+    if _op["cls"] != "read":
+        continue
+    _op["params"] = [p for p in _op["params"] if p["py"] not in _REMOVED]
+    for _p in _op["params"]:
+        if _p["py"] == "page_size":
+            _p["desc"] = "Items per page, 1 to 50 (default is the server's page size). Use page_number to read further pages."
+        elif _p["py"] == "page_number":
+            _p["desc"] = "Page to read, starting at 1. The result names the next page when there is one."
+    if _op["params"] and any(p["py"] == "page_size" for p in _op["params"]):
+        _op["summary"] = (_op["summary"].split(". ")[0].rstrip(".") + ". Contact people, e-mail, phone, "
+                          "custom properties and secrets are not returned.")

@@ -84,14 +84,22 @@ def classify_status(status_code: int) -> tuple[str, bool]:
 
 
 class NcentralError(Exception):
-    def __init__(self, status_code: int, message: str):
+    """``retryable`` / ``refused`` override the status-based defaults (set for writes)."""
+
+    def __init__(self, status_code: int, message: str, *, retryable: bool | None = None, refused: bool | None = None):
         self.status_code = status_code
         self.message = message
+        self.retryable = retryable
+        self.refused = refused
         super().__init__(f"N-central API error {status_code}: {message}")
 
     def to_envelope(self) -> str:
         code, retryable = classify_status(self.status_code)
-        return error_envelope(code, self.message, retryable)
+        return error_envelope(code, self.message, retryable if self.retryable is None else self.retryable)
+
+
+UNSURE = "The change may have executed. Check the current state before sending it again."
+NOT_EXECUTED = "Not executed: N-central rate-limited the request. Wait a moment, then send it again."
 
 
 @dataclass(frozen=True)
@@ -181,8 +189,16 @@ class NcentralClient:
         resp = await self._send(method, path, params, body, await self._bearer())
         if resp.status_code == 401:
             resp = await self._send(method, path, params, body, await self._bearer(renew=True))
-        if resp.status_code >= 400:
-            raise NcentralError(resp.status_code, self._redact(_error_message(resp, path)))
+        status = resp.status_code
+        if method.upper() != "GET":  # a write is sent once and its redirect is not followed
+            if status == 429:
+                raise NcentralError(429, NOT_EXECUTED, retryable=True, refused=True)
+            if status >= 500 or status == 408 or 300 <= status < 400:
+                raise NcentralError(status, f"{UNSURE} (HTTP {status})", retryable=False, refused=False)
+            if status == 200 and not (resp.content and resp.content.strip()):
+                raise NcentralError(status, f"{UNSURE} (empty response)", retryable=False, refused=False)
+        if status >= 400:
+            raise NcentralError(status, self._redact(_error_message(resp, path)))
         return _parse_body(resp)
 
     async def _send(self, method: str, path: str, params: dict[str, Any] | None, body: Any, token: str) -> httpx.Response:
@@ -211,9 +227,8 @@ class NcentralClient:
                 method, path, status, (time.monotonic() - t0) * 1000, attempt,
             )
 
-            # 429 is refused before processing, so any method may retry it; other
-            # failures are retried only for reads, so a write never runs twice.
-            retryable = status == 429 or (method == "GET" and (status == 0 or status >= 500))
+            # Only reads are retried; a write is sent once (a 429 is reported as not executed).
+            retryable = method == "GET" and (status == 429 or status == 0 or status >= 500)
             if retryable and attempt < _MAX_RETRIES:
                 delay = _retry_delay(resp, attempt)
                 if time.monotonic() - started + delay < _CALL_BUDGET_SECONDS:
@@ -222,7 +237,7 @@ class NcentralClient:
                     continue
             if error is not None:
                 if method != "GET" and status == 0:
-                    error.message += "; the change may or may not have been applied, check before retrying"
+                    error = NcentralError(0, f"{UNSURE} ({error.message})", retryable=False, refused=False)
                 raise error
             assert resp is not None
             return resp
